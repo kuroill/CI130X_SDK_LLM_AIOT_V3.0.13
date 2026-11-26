@@ -39,3 +39,12 @@ projects/*/project_file/build
 
 # Serial monitor and tool logs
 *.log
+
+# macOS Finder metadata
+.DS_Store
+
+# Firmware/OTA images (vendor .bin inputs already tracked stay tracked)
+*.bin
+
+# Python test bytecode
+__pycache__/
