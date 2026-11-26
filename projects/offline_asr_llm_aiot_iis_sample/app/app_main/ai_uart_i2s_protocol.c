@@ -964,12 +964,22 @@ void ai_uart_i2s_handle_command(const ai_uart_i2s_command_t *cmd)
         send_ack(cmd->seq, AI_UART_ACK_OK);
         break;
     case AI_UART_MSG_ENTER_WAKEUP_WAIT:
+    {
+        extern void change_asr_wakeup_word(void);
         set_conversation_state(CI_CONVERSATION_STATE_INACTIVE);
         stop_downlink();
         send_ack(cmd->seq, AI_UART_ACK_OK);
         set_state_exit_wakeup();
         send_state(AI_UART_STATE_WAKEUP_WAIT);
+        /* Waiting for wake must also run the dedicated wake model (group 1),
+         * as the SDK's own exit-wakeup path does. set_state_exit_wakeup()
+         * only clears the wake state, which left the command model (group 0)
+         * active after every ESP-ended conversation. This runs in the system
+         * task, so the switch completes before any later ASR result is
+         * handled; it is a no-op when group 1 is already active. */
+        change_asr_wakeup_word();
         break;
+    }
     case AI_UART_MSG_ENTER_OTA_MODE:
         stop_downlink();
         if(!persist_ota_mcu_status(5))
