@@ -76,6 +76,8 @@ python3 monitor_ci1306_ai_uart.py /dev/cu.usbserial-110 | tee -a ci1306-latest.l
 cd C:\Mac\Home\Documents\Work\Lenwell\CI130X_SDK_LLM_AIOT_V3.0.13
 .\monitor_ci1306_ai_uart.bat list
 .\monitor_ci1306_ai_uart.bat COM3 921600 2>&1 | Tee-Object -FilePath .\ci1306-windows.log -Append
+.\monitor_ci1306_ai_uart.bat COM6 921600 2>&1 | Tee-Object -FilePath .\ci1306-windows.log -Append
+.\monitor_ci1306_ai_uart.bat COM7 921600 2>&1 | Tee-Object -FilePath .\ci1306-windows.log -Append
 ```
 
 将 `COM3` 换成上一步列出的 CI 端口。日志实时显示并追加到 SDK 根目录的 `ci1306-windows.log`，按 Ctrl+C 结束。
