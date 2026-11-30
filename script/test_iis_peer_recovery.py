@@ -162,6 +162,7 @@ static int IISDMA_TX_ADDR_Get(int d,int c) { return 0; }
 #define CI_ASSERT(x, ...) assert(x)
 '''
     source += types
+    source += "static volatile uint32_t cm_output_irq_count[MAX_CODEC_NUM];\n"
     for name in ("iis_tx_try_enable",):
         source += function(IIS, name)
     for name in ("get_iis_dma_channel", "cm_trace_output_block", "cm_start_output_dma", "cm_is_external_slave_output",

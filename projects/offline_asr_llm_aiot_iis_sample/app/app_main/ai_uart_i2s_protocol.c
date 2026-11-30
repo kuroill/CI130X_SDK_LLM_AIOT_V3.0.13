@@ -440,13 +440,18 @@ static uint32_t copy_downlink_pcm_with_trace(const int16_t *input, int16_t *outp
     uint32_t sample_count, ai_downlink_pcm_trace_t *trace)
 {
     uint32_t nonzero_samples = 0;
+    /* The trace keeps the received samples so it still matches the ESP hash;
+     * the DAC gets them multiplied by the factor HPOUT removed (gain staging). */
+    int64_t boost_q16 = (int64_t)audio_play_downlink_pcm_boost_q16();
     for(uint32_t i = 0; i < sample_count; i++)
     {
         int16_t left = input[2U * i];
         int16_t right = input[2U * i + 1U];
         int32_t sample = left;
         uint32_t magnitude = (uint32_t)(sample < 0 ? -sample : sample);
-        output[i] = left;
+        int64_t product = (int64_t)left * boost_q16;
+        int64_t staged = product >= 0 ? (product + 32768) >> 16 : -((-product + 32768) >> 16);
+        output[i] = (int16_t)(staged > 32767 ? 32767 : (staged < -32768 ? -32768 : staged));
         if(magnitude > trace->peak)
         {
             trace->peak = magnitude;
@@ -520,8 +525,10 @@ void ai_uart_i2s_handle_downlink_fault(uint32_t generation)
     xSemaphoreGive(downlink_mutex);
     /* Only called by the system message owner. No START can interleave between
      * the generation check and stop; worker faults cannot change generation. */
-    stop_downlink();
+    /* Log before the hardware stop: if the stop itself stalls, the cause
+     * must already be on the console. */
     report_downlink_fault(generation, fault, detail);
+    stop_downlink();
     send_state(AI_UART_STATE_LISTENING);
 }
 

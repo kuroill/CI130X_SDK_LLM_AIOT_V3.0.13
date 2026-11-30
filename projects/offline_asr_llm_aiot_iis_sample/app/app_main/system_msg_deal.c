@@ -708,7 +708,7 @@ uint8_t vol_set(char vol)
 void vol_set_from_esp_percent(uint16_t percent)
 {
     esp_volume_override_active = 1;
-    audio_play_set_vol_gain(VOLUME_OUTPUT_MAX_PERCENT);
+    /* Sets both the HPOUT step and the PCM level for this volume. */
     audio_play_set_pcm_gain_percent(percent);
 }
 
@@ -1213,7 +1213,6 @@ void UserTaskManageProcess(void *p_arg)
                     /* ESP32 is the persistent volume owner and resends SET_VOLUME
                      * after every CI runtime epoch. Use a safe local fallback until then. */
                     esp_volume_override_active = 0;
-                    audio_play_set_vol_gain(VOLUME_OUTPUT_MAX_PERCENT);
                     audio_play_set_pcm_gain_percent(50U);
 
                     #if (EXCEPTION_RST_SKIP_BOOT_PROMPT)

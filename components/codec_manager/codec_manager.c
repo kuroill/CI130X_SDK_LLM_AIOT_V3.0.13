@@ -912,6 +912,14 @@ int cm_cancel_slave_output(int codec_index)
     return result;
 }
 
+/* TX DMA completions per codec, read by cm_stop_codec to tell a stalled DMA
+ * from a slow drain. Written only by cm_output_interrupt_handler. */
+static volatile uint32_t cm_output_irq_count[MAX_CODEC_NUM];
+
+/* A stalled TX DMA never returns its two in-flight buffers. Callers hold
+ * lifecycle locks (cm.semaphore, AI downlink mutex), so the wait is bounded. */
+#define CM_OUTPUT_STOP_WAIT_MS 200
+
 int cm_stop_codec(int codec_index, io_direction_t io_dir)
 {
     xSemaphoreTake(cm.semaphore, portMAX_DELAY);
@@ -919,6 +927,8 @@ int cm_stop_codec(int codec_index, io_direction_t io_dir)
     {
         void * pcm_buffer;
         BaseType_t rst;
+        uint8_t drain_timed_out = 0;
+        uint32_t irq_before = cm_output_irq_count[codec_index];
         // 若在ISR中调用该接口，需确保busy queue已经清空再调用cm_stop_codec
         // 已写入busy queue的buffer转移到idle queue；
         if(!check_curr_trap())
@@ -932,9 +942,14 @@ int cm_stop_codec(int codec_index, io_direction_t io_dir)
         // 等待硬件正在播放的buffer播放完成，转入idle queue
         if(!check_curr_trap())
         {
+            TickType_t wait_started = xTaskGetTickCount();
             while(uxQueueMessagesWaiting(cm.codec_info[codec_index].play_buffer_queue.idle_queue) != cm.codec_info[codec_index].play_buffer_info.buffer_num)
             {
-                // mprintf("idle queue buffer count: %d\n", uxQueueMessagesWaiting(cm.codec_info[codec_index].play_buffer_queue.idle_queue));
+                if((xTaskGetTickCount() - wait_started) >= pdMS_TO_TICKS(CM_OUTPUT_STOP_WAIT_MS))
+                {
+                    drain_timed_out = 1;
+                    break;
+                }
                 vTaskDelay(1);
             }
         }
@@ -946,6 +961,38 @@ int cm_stop_codec(int codec_index, io_direction_t io_dir)
         IISDMA_ChannelENConfig(IISDMAx,iis_dma_channel,IISxDMA_TX_EN,DISABLE);
         IISDMA_ADDRRollBackINT(IISDMAx,iis_dma_channel,IISxDMA_TX_EN,DISABLE);
         iis_tx_enable(IISx,code_info_p->codec_hw_info.output_iis.tx_cha,DISABLE);
+        if(drain_timed_out)
+        {
+            /* DMA and its interrupt are off: reclaim the buffers the ISR still
+             * owns so the next start sees a full idle queue. Clearing the
+             * ISR's pointers first keeps a late pending IRQ from returning
+             * them a second time. */
+            play_buffer_queue_t *queue = &code_info_p->play_buffer_queue;
+            uint32_t zero_begin = (uint32_t)&cm.zero_buffer[0];
+            uint32_t zero_end = (uint32_t)&cm.zero_buffer[ZERO_BUFFER_SIZE];
+            uint32_t owned[2];
+            portENTER_CRITICAL();
+            owned[0] = queue->last_data_begin_addr;
+            owned[1] = queue->data_begin_addr;
+            queue->last_data_begin_addr = 0;
+            queue->data_begin_addr = zero_begin;
+            queue->data_current_addr = zero_end;
+            queue->data_end_addr = zero_end;
+            portEXIT_CRITICAL();
+            for(int i = 0; i < 2; i++)
+            {
+                if(owned[i] && (owned[i] < zero_begin || owned[i] >= zero_end))
+                {
+                    void *buffer = (void *)owned[i];
+                    xQueueSend(queue->idle_queue, &buffer, 0);
+                }
+            }
+            mprintf("[CM] output stop drain timeout codec=%d waitMs=%u irqDuringWait=%lu idle=%u expected=%u\r\n",
+                codec_index, (unsigned int)CM_OUTPUT_STOP_WAIT_MS,
+                (unsigned long)(cm_output_irq_count[codec_index] - irq_before),
+                (unsigned int)uxQueueMessagesWaiting(queue->idle_queue),
+                (unsigned int)code_info_p->play_buffer_info.buffer_num);
+        }
         if (cm.codec_info[codec_index].codec_hw_info.codec_if.codec_stop)
         {
             cm.codec_info[codec_index].codec_hw_info.codec_if.codec_stop(io_dir);
@@ -1388,6 +1435,8 @@ void cm_output_interrupt_handler(IISDMAChax dma_channel, BaseType_t * xHigherPri
     int codec_index = cm.dma_channel_to_codec_index[dma_channel];
     codec_info_t * code_info_p = &(cm.codec_info[codec_index]);
     play_buffer_queue_t * play_buffer_queue = &(code_info_p->play_buffer_queue);
+
+    cm_output_irq_count[codec_index]++;
 
     /* DMA owns buffers from STARTING onward, before TX load is acknowledged.
      * A late canceled slave-TX IRQ must never return reclaimed buffers twice. */

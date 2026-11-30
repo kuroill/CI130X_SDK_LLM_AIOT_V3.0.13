@@ -157,6 +157,8 @@ int32_t audio_play_output_target_percent(void);
 /** Set the ESP user volume percent; locally decoded prompt PCM uses its
  * curve-mapped level, matching the ESP dialogue PCM. */
 void audio_play_set_pcm_gain_percent(uint16_t percent);
+/* Q16 digital factor that restores the HPOUT attenuation for ESP downlink PCM. */
+uint32_t audio_play_downlink_pcm_boost_q16(void);
 
 /**
  * @brief 注册音频解码器宏

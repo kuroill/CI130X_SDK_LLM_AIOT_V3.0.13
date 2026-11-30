@@ -227,7 +227,10 @@ const aec_config_t aec_config =
 	.aec_control_mode = ENABLE_PLAYING_STATE_MODE,     //ENABLE_PLAYING_STATE_MODE:根据播报状态进行aec控制;  COMPUTE_REF_AMPL_MODE:根据参考幅值大小进行aec控制
 	.aec_gain = 1.0f,							       //增益数值
 	.aec_enable_threshold = 2000.0f,	               //参考信号判断门限值  
-	.nlp_flag = 2,
+	/* Mode 3 cascades the low-distortion NLP (mode 2) with the stronger mode 1.
+	 * At 80% volume mode 2 left post-AEC echo peaks of ~8.5k at a reply's
+	 * tail, which the server confirmed as a user interruption. */
+	.nlp_flag = 3,
 	.aggr_mode = 1,
 	.fft_size = 256,	   //频域处理频点数
 	/* These are PGA gains only; the board sets each preamp (MIC 12 dB, REF per

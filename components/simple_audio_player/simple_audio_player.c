@@ -119,6 +119,19 @@ static volatile uint8_t g_output_gate_active = 0U;
 static volatile int32_t g_output_gate_percent = 0;
 static volatile uint16_t g_audio_play_user_percent = 50U;
 static volatile uint16_t g_audio_play_pcm_gain_percent = 50U;
+/* Gain staging: the user volume used to be applied only to PCM while HPOUT
+ * stayed at its +7.5 dB top step, so the DAC/HPOUT noise floor reached the PA
+ * (x20) at full strength at every volume. Each whole 1.5 dB HPOUT step of the
+ * attenuation now comes from the analog stage and the same factor is restored
+ * digitally, so loudness is unchanged and the floor drops with the volume. */
+#define HPOUT_TOP_CODE 31U
+#define HPOUT_MAX_ATTENUATION_STEPS 30U /* code 0 also clears the DAC digital gain */
+static const uint32_t hpout_step_gain_q16[HPOUT_MAX_ATTENUATION_STEPS + 1U] = {
+    65536, 77890, 92572, 110022, 130762, 155410, 184706, 219523, 260904, 310084,
+    368536, 438006, 520571, 618700, 735326, 873937, 1038676, 1234468, 1467168, 1743733,
+    2072430, 2463088, 2927386, 3479204, 4135042, 4914507, 5840902, 6941925, 8250494, 9805730,
+    11654132}; /* round(65536 * 10^(1.5 dB * n / 20)) */
+static volatile uint32_t g_downlink_pcm_boost_q16 = 65536U;
 
 /* Local playback and the system downlink owner hand off via SAP_STATE_IDLE.
  * Keep PA state with its hardware executor, not the inactive Wi-Fi protocol. */
@@ -136,7 +149,7 @@ static audio_pa_state_t audio_pa_state = AUDIO_PA_STATE_UNKNOWN;
  * PCM plus the +10 dB DAC digital gain stays below clipping. */
 #define ESP_VOLUME_TO_LOCAL_PROMPT_DENOMINATOR 25000
 #define ESP_VOLUME_LINEAR_LIMIT_PERCENT 60U
-#define ESP_VOLUME_MAX_PCM_LEVEL 64U // 与 ESP SPEAKER_VOLUME_MAX_PCM_LEVEL 一致；2026-11-24 由 78 下调，100% 音量回声削顶
+#define ESP_VOLUME_MAX_PCM_LEVEL 78U // 与 ESP SPEAKER_VOLUME_MAX_PCM_LEVEL 一致；11-24 曾降到 64，11-30 恢复 78
 
 #if (PLAYBACK_DAC_DIGITAL_GAIN_DB < -117) || (PLAYBACK_DAC_DIGITAL_GAIN_DB > 10)
 #error "PLAYBACK_DAC_DIGITAL_GAIN_DB must be in the CI1306 DAC range [-117, 10] dB"
@@ -330,8 +343,28 @@ void audio_play_set_pcm_gain_percent(uint16_t percent)
              (ESP_VOLUME_MAX_PCM_LEVEL - ESP_VOLUME_LINEAR_LIMIT_PERCENT)) /
             (100U - ESP_VOLUME_LINEAR_LIMIT_PERCENT));
     }
+    uint32_t steps = 0;
+    while(steps < HPOUT_MAX_ATTENUATION_STEPS &&
+          (uint32_t)level * hpout_step_gain_q16[steps + 1U] <= ((uint32_t)ESP_VOLUME_MAX_PCM_LEVEL << 16))
+    {
+        steps++;
+    }
     g_audio_play_user_percent = percent;
-    g_audio_play_pcm_gain_percent = level;
+    /* Local prompts scale PCM here; ESP downlink PCM arrives already scaled
+     * by level and is multiplied by the same step gain in the DAC copy. */
+    g_audio_play_pcm_gain_percent =
+        (uint16_t)(((uint32_t)level * hpout_step_gain_q16[steps] + 32768U) >> 16);
+    g_downlink_pcm_boost_q16 = hpout_step_gain_q16[steps];
+    /* Percent whose driver mapping (percent * 31 / 100, truncated) is the code. */
+    audio_play_set_vol_gain((int32_t)(((HPOUT_TOP_CODE - steps) * 100U + 30U) / HPOUT_TOP_CODE));
+    mprintf("[AUDIO] volume staging userPercent=%u pcmLevel=%u hpoutCode=%lu downlinkBoostQ16=%lu localPcmLevel=%u\r\n",
+        (unsigned int)percent, (unsigned int)level, (unsigned long)(HPOUT_TOP_CODE - steps),
+        (unsigned long)g_downlink_pcm_boost_q16, (unsigned int)g_audio_play_pcm_gain_percent);
+}
+
+uint32_t audio_play_downlink_pcm_boost_q16(void)
+{
+    return g_downlink_pcm_boost_q16;
 }
 
 static void audio_play_apply_local_pcm_gain(void *pcm_buf, uint32_t buf_size)

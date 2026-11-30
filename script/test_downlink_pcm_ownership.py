@@ -160,6 +160,7 @@ def worker_fixture():
 #define AI_DOWNLINK_FINISH_POLL_MS 5
 #define portTICK_PERIOD_MS 1
 static void mprintf(const char *format, ...) { (void)format; }
+static uint32_t audio_play_downlink_pcm_boost_q16(void) { return 65536U; }
 typedef uint32_t TickType_t;
 enum { PLAY_PRE_AUDIO_CODEC_ID, PLAY_CODEC_ID, CODEC_OUTPUT, ENABLE, DISABLE,
        CI_SS_PLAY_STATE, CI_SS_PLAY_STATE_PLAYING, CI_SS_PLAY_STATE_PLAYING_TO_IDLE,

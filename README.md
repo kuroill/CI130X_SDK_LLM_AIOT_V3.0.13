@@ -47,7 +47,7 @@ cd .\projects\offline_asr_llm_aiot_iis_sample\firmware
 
 ```powershell
 cd C:\Mac\Home\Documents\Work\Lenwell\CI130X_SDK_LLM_AIOT_V3.0.13\ota_v4
-$ver = '3.0.30'
+$ver = '3.0.31'
 Copy-Item "..\projects\offline_asr_llm_aiot_iis_sample\firmware\full_ci1306_V$ver.bin" .
 powershell -ExecutionPolicy Bypass -File .\make_ota.ps1 ".\full_ci1306_V$ver.bin"
 ```
@@ -87,5 +87,6 @@ cd C:\Mac\Home\Documents\Work\Lenwell\CI130X_SDK_LLM_AIOT_V3.0.13
 - CI1306 负责本地唤醒、提示音、回声消除和音频采集播放，通过 UART 和 I2S 连接 ESP32-S3。串口速率为 921600；将示例端口换成 CI 转接器的实际端口，按 Ctrl+C 退出监视。
 - 编译命令检查 Nuclei GCC 9.2.0，清理并编译 BNPU 和 MCU，合并生成 `firmware/user_code/user_code.bin`。编译失败时先解决报错，再打包。
 - 排查漏响提示音时，依次看 `WAKE_DETECTED` 和 `DING_DONE`。后者表示播放完成回调，扬声器是否响仍需实听。有过爆音的设备先用低音量短句验证。
+- 音量分级：ESP 按音量缩放 PCM，CI 收到后把能放大的整数个 1.5 dB 步进转成数字放大，同时把 HPOUT 模拟增益降低相同步数，总音量不变，HPOUT 本底噪声随之降低（音量 10 约 -15 dB）。音量 ≥60 时 PCM 已接近满幅，HPOUT 保持最大，不能再降噪。启动及每次改音量会打印 `[AUDIO] volume staging ... hpoutCode=`，`script/test_volume_gain_staging.py` 校验 1–100 每档映射。若低音量仍有底噪，或 HPOUT 已降仍听不出差别，噪声来自 HPOUT 之后（PA 输入、地线、电源），需改硬件（如降低 8002A 增益电阻 R25）。
 
 [启英泰伦文档中心](https://document.chipintelli.com/) · [ESP32 命令](../lenwell-firmware/README.md) · [UART / I2S 协议](../lenwell-firmware/UART_I2S_PROTOCOL.md)
