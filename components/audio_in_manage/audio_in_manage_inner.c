@@ -398,6 +398,13 @@ void audio_in_manage_inner_task(void *p)
             ci_logerr(CI_LOG_ERROR, "CI_SS_AST_STATE = %d\n", asr_state);
 
             _delay_10us_240M(1000);
+            /* Optional app hook: report this reset reason after reboot. */
+            extern void ci_reset_note_record(uint8_t reason, uint32_t detail) __attribute__((weak));
+            if (ci_reset_note_record)
+            {
+                ci_reset_note_record(5U /* CI_RESTART_REASON_ASR_ERROR */,
+                    ((uint32_t)(sys_err_flag & 0xffff) << 16) | ((uint32_t)asr_state & 0xffff));
+            }
             extern void dpmu_software_reset_system_config(void);
             dpmu_software_reset_system_config();
         }

@@ -356,7 +356,9 @@ void userapp_deal_com_msg(sys_msg_com_data_t *com_data)
                      {
                         mprintf("system reset...\r\n");
                         //Scu_SoftwareRst_System();
+                        #if CONFIG_CI_LOG_UART /* 0 = log off: no UART to drain */
                         UartPollingSenddone((UART_TypeDef*)CONFIG_CI_LOG_UART);
+                        #endif
                         dpmu_software_reset_system_config();
                      }
                 break;

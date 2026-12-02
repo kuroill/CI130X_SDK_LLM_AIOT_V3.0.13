@@ -96,6 +96,9 @@ xTimerHandle exit_wakeup_timer = NULL;
 
 /* 系统消息队列 */
 static QueueHandle_t sys_msg_queue = NULL;
+/* Dequeued-message count; the AI UART supervisor reads it to tell a blocked
+ * system task (messages pending, count frozen) from an idle one. */
+static volatile uint32_t sys_msg_received_count;
 /* 用于忽略退出唤醒的标志，因为存在收到asr识别结果的同时收到退出唤醒的定时器事件，此时不应退出唤醒 */
 static int8_t ignore_exit_wakeup = 0;
 
@@ -745,6 +748,12 @@ void sys_msg_task_initial(void)
  * @param xHigherPriorityTaskWoken : if call this not from isr set NULL
  * @return BaseType_t
  */
+void sys_msg_progress(uint32_t *received, uint32_t *pending)
+{
+    *received = sys_msg_received_count;
+    *pending = sys_msg_queue ? (uint32_t)uxQueueMessagesWaiting(sys_msg_queue) : 0U;
+}
+
 BaseType_t send_msg_to_sys_task(sys_msg_t *send_msg,BaseType_t *xHigherPriorityTaskWoken)
 {
     if(0 != check_curr_trap())
@@ -1179,6 +1188,7 @@ void UserTaskManageProcess(void *p_arg)
 
         if(pdPASS == err)
         {
+            sys_msg_received_count++;
             /* 根据消息来源来处理对应消息，用户可以自己创建属于自己的系统消息类型 */
             switch (rev_msg.msg_type)
             {

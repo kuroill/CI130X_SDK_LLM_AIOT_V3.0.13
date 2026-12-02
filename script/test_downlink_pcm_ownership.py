@@ -209,6 +209,14 @@ static void audio_play_hw_pa_da_ctl(int en,bool unused) {
 static void cm_stop_codec(int a,int b) {
     assert(owner_system && held && !pa_on && muted); ++codec_stops;
 }
+typedef enum { AUDIO_OUTPUT_OWNER_NONE, AUDIO_OUTPUT_OWNER_LOCAL,
+               AUDIO_OUTPUT_OWNER_DOWNLINK } audio_output_owner_t;
+static int output_releases;
+static void audio_output_release(audio_output_owner_t owner) {
+    /* The DAC is released only after its DMA and PA are stopped. */
+    assert(owner_system && held && owner==AUDIO_OUTPUT_OWNER_DOWNLINK && !pa_on && codec_stops);
+    ++output_releases;
+}
 static void cm_report_output_diagnostics(int i,const char *s) { assert(owner_system && !held); }
 static int ciss_get(int key) { return CI_SS_PLAY_STATE_PLAYING; }
 static void ciss_set(int key,int value) { assert(owner_system); }

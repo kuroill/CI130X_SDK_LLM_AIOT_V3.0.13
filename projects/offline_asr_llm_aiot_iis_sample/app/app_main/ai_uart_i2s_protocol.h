@@ -27,5 +27,8 @@ void ai_uart_i2s_on_wake(uint16_t wake_id);
 void ai_uart_i2s_on_ding_done(void);
 /* Non-wake command recognized while awake; ESP decides any local action. */
 void ai_uart_i2s_on_command(uint16_t command_id, uint8_t score);
+/* Records why this runtime is about to reset (CI_RESTART_REASON_*); the next
+ * boot reports it to ESP in RUNTIME_STARTED. Safe from any task. */
+void ci_reset_note_record(uint8_t reason, uint32_t detail);
 
 #endif

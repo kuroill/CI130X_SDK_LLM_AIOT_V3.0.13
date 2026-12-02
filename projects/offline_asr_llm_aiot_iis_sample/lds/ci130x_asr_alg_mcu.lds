@@ -231,11 +231,15 @@ SECTIONS
     . = ALIGN(8);
     PROVIDE( __bss_end = . );
     
-    .no_init (NOLOAD) :
+    /* A region-placed section starts at the region's next free address, not
+     * at '.', so the ALIGN(8) above moves only __bss_end. Align the section
+     * itself, or startup's bss clear zeroes its first word (reset note). */
+    .no_init (NOLOAD) : ALIGN(8)
     {
     	*(.no_init)
         . = ALIGN(4);
     } >SRAM AT>SRAM 
+    ASSERT(ADDR(.no_init) >= __bss_end, ".no_init overlaps the bss clear range")
 
     . = ALIGN(8);
     PROVIDE( _end = . );

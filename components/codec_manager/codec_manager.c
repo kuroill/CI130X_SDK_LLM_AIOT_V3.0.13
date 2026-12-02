@@ -36,6 +36,7 @@ typedef struct
     uint32_t data_end_addr;                             // 使用中的BUFFER的起始地址
     int32_t data_current_addr;                          // BUFFER中正在使用的block起始地址
     uint32_t last_data_begin_addr;                      // 在data_begin_addr切换后，保存还在硬件中播放的BUFFER地址
+    uint32_t queue_capacity;                            // idle/busy 队列创建时的容量
 }play_buffer_queue_t;
 
 typedef struct
@@ -518,60 +519,57 @@ int cm_config_pcm_buffer(int codec_index, io_direction_t io_dir, cm_pcm_buffer_i
     }
     else
     {
-        p_codec_info->play_buffer_info = pcm_buffer_info->play_buffer_info;
+        uint32_t buffer_num = pcm_buffer_info->play_buffer_info.buffer_num;
         buffer_queue = &(p_codec_info->play_buffer_queue);
 
-        if (buffer_queue->idle_queue)
+        /* The output DMA ISR dereferences these queue handles. Reconfigure
+         * only a stopped output (PLAY owners serialize through the audio
+         * output arbiter) and keep the handles alive: deleting them under a
+         * late IRQ or a concurrent writer corrupts the heap and silently
+         * stalls TX. Reset in place unless the capacity must grow. */
+        xSemaphoreTake(cm.semaphore, portMAX_DELAY);
+        if (buffer_queue->idle_queue && buffer_queue->queue_capacity < buffer_num)
         {
-            // if (p_codec_info->play_buffer_info.buffer_size > p_codec_info->play_buffer_info.buffer_size
-            //     || p_codec_info->play_buffer_info.buffer_num > p_codec_info->play_buffer_info.buffer_num)
-            {
-                // if (buffer_queue->data_begin_addr)
-                // {
-                //     free((void*)buffer_queue->data_begin_addr);                
-                // }
-                // void * p_addr;
-                // while(uxQueueMessagesWaiting(buffer_queue->idle_queue) > 0)
-                // {                
-                //     xQueueReceive(buffer_queue->idle_queue, &p_addr, portMAX_DELAY);
-                //     free(p_addr);
-                // }
-                // while(uxQueueMessagesWaiting(buffer_queue->busy_queue) > 0)
-                // {
-                //     xQueueReceive(buffer_queue->busy_queue, &p_addr, portMAX_DELAY);
-                //     free(p_addr);
-                // }
-                vQueueDelete(buffer_queue->idle_queue);
-                vQueueDelete(buffer_queue->busy_queue);
-                buffer_queue->idle_queue = 0;
-                buffer_queue->busy_queue = 0;
-            }
+            vQueueDelete(buffer_queue->idle_queue);
+            vQueueDelete(buffer_queue->busy_queue);
+            buffer_queue->idle_queue = 0;
+            buffer_queue->busy_queue = 0;
+            buffer_queue->queue_capacity = 0;
         }
         if (!buffer_queue->idle_queue)
         {
-            buffer_queue->idle_queue = xQueueCreate(p_codec_info->play_buffer_info.buffer_num, sizeof(void*));
-            buffer_queue->busy_queue = xQueueCreate(p_codec_info->play_buffer_info.buffer_num, sizeof(void*));
+            buffer_queue->idle_queue = xQueueCreate(buffer_num, sizeof(void*));
+            buffer_queue->busy_queue = xQueueCreate(buffer_num, sizeof(void*));
+            CI_ASSERT(buffer_queue->idle_queue && buffer_queue->busy_queue, "cm play queue\r\n");
+            buffer_queue->queue_capacity = buffer_num;
         }
-        
-        play_buffer_queue_t * play_buffer_queue_p = &(cm.codec_info[codec_index].play_buffer_queue);
-        for(int i = 0;i < pcm_buffer_info->play_buffer_info.buffer_num;i++)
-        {   
-            //void *p = pvPortMalloc(p_codec_info->play_buffer_info.buffer_size);
-            void *p = (void*)(((uint32_t)pcm_buffer_info->play_buffer_info.pcm_buffer) + pcm_buffer_info->play_buffer_info.buffer_size*i);
-            if (!p)
-            {
-                ci_logerr(CI_LOG_ERROR, "not enough memory\n");
-            }
-            else
-            {
-                xQueueSend(play_buffer_queue_p->idle_queue, &p, portMAX_DELAY);
-            }
+        else
+        {
+            xQueueReset(buffer_queue->idle_queue);
+            xQueueReset(buffer_queue->busy_queue);
         }
+        p_codec_info->play_buffer_info = pcm_buffer_info->play_buffer_info;
 
-        play_buffer_queue_p->data_begin_addr = (uint32_t)&cm.zero_buffer[0];
-        play_buffer_queue_p->data_current_addr = (uint32_t)&cm.zero_buffer[ZERO_BUFFER_SIZE];
-        play_buffer_queue_p->data_end_addr = (uint32_t)&cm.zero_buffer[ZERO_BUFFER_SIZE];
+        portENTER_CRITICAL();
+        buffer_queue->data_begin_addr = (uint32_t)&cm.zero_buffer[0];
+        buffer_queue->data_current_addr = (uint32_t)&cm.zero_buffer[ZERO_BUFFER_SIZE];
+        buffer_queue->data_end_addr = (uint32_t)&cm.zero_buffer[ZERO_BUFFER_SIZE];
+        /* A buffer of the previous owner must never be returned into the
+         * new owner's idle queue by a late completion interrupt. */
+        buffer_queue->last_data_begin_addr = 0;
+        portEXIT_CRITICAL();
+
+        for (uint32_t i = 0; i < buffer_num; i++)
+        {
+            void *p = (void*)(((uint32_t)pcm_buffer_info->play_buffer_info.pcm_buffer) + pcm_buffer_info->play_buffer_info.buffer_size*i);
+            if (pdTRUE != xQueueSend(buffer_queue->idle_queue, &p, 0))
+            {
+                ci_logerr(CI_LOG_ERROR, "cm play queue fill failed\n");
+            }
+        }
+        xSemaphoreGive(cm.semaphore);
     }
+    return 0;
 }
 
 int cm_config_codec(int codec_index, io_direction_t io_dir, cm_sound_info_t * sound_info)

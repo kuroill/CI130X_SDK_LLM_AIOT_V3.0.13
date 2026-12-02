@@ -81,7 +81,9 @@ extern char __FREERTOSHEAP_SIZE;
 /* Hook function related definitions. */
 #define configUSE_IDLE_HOOK                             0
 #define configUSE_TICK_HOOK                             0
-#define configCHECK_FOR_STACK_OVERFLOW                  0
+/* Method 2: the 16-word fill pattern at each task's stack limit is checked on
+ * every context switch; the application hook reports the task and resets. */
+#define configCHECK_FOR_STACK_OVERFLOW                  2
 #define configUSE_MALLOC_FAILED_HOOK                    0
 #define configUSE_DAEMON_TASK_STARTUP_HOOK              0
 

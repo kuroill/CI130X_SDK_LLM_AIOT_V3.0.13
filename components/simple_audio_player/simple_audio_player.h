@@ -107,6 +107,26 @@ bool sap_flash_prompt_completed(void);
  */
 void sap_stop();
 
+/* PLAY_CODEC_ID output owner. The local player and the ESP downlink share one
+ * DAC, its PCM queues and the PA; only the owner may configure, start or stop
+ * them. sap_get_state() is not a lock: a queued START is still IDLE. */
+typedef enum
+{
+    AUDIO_OUTPUT_OWNER_NONE = 0,
+    AUDIO_OUTPUT_OWNER_LOCAL,
+    AUDIO_OUTPUT_OWNER_DOWNLINK,
+} audio_output_owner_t;
+
+/** Non-reentrant claim; false when another owner holds the output. */
+bool audio_output_claim(audio_output_owner_t owner);
+/** Releases only when owner currently holds the output. */
+void audio_output_release(audio_output_owner_t owner);
+audio_output_owner_t audio_output_current_owner(void);
+/** Player task loop iterations; frozen while non-IDLE means a stuck player. */
+uint32_t sap_progress_count(void);
+/** Prompt-queue idle PA close; skipped while the ESP downlink owns output. */
+void audio_play_idle_pa_off(bool is_control_pa);
+
 /**
  * @brief 注册解码器接口
  * 

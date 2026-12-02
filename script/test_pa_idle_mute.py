@@ -121,18 +121,41 @@ static int ciss_get(int key) { assert(key == CI_SS_PLAY_STATE); return play_stat
 static void ciss_set(int key, int value) { assert(key == CI_SS_PLAY_STATE); play_state = value; }
 static int sap_get_state(void) { return local_state; }
 static void sap_stop(void) { ++stop_requested; }
+/* Output arbiter model (production semantics: exclusive, owner-only release). */
+typedef enum { AUDIO_OUTPUT_OWNER_NONE, AUDIO_OUTPUT_OWNER_LOCAL,
+               AUDIO_OUTPUT_OWNER_DOWNLINK } audio_output_owner_t;
+static audio_output_owner_t output_owner;
+static bool audio_output_claim(audio_output_owner_t owner) {
+    if (output_owner != AUDIO_OUTPUT_OWNER_NONE) return false;
+    output_owner = owner;
+    return true;
+}
+static void audio_output_release(audio_output_owner_t owner) {
+    if (output_owner == owner) output_owner = AUDIO_OUTPUT_OWNER_NONE;
+}
+static audio_output_owner_t audio_output_current_owner(void) { return output_owner; }
+static void audio_play_hw_pa_da_ctl(FunctionalState cmd, bool is_control_pa);
+static void audio_play_idle_pa_off(bool is_control_pa) {
+    if (output_owner != AUDIO_OUTPUT_OWNER_DOWNLINK) audio_play_hw_pa_da_ctl(DISABLE, is_control_pa);
+}
 static uint8_t wait_audio_play_idle(unsigned timeout) {
     assert(timeout == AI_PLAY_STOP_WAIT_MS);
     if (!local_stop_ok) return 0;
     local_state = SAP_STATE_IDLE;
+    /* The player releases its claim before it reports IDLE. */
+    audio_output_release(AUDIO_OUTPUT_OWNER_LOCAL);
     return 1;
 }
 static void cm_set_codec_mute(int index, int dir, int channels, FunctionalState en) {
     assert(index == PLAY_CODEC_ID && dir == CODEC_OUTPUT && channels == 3);
     input_muted = en;
 }
+static int pcm_configs;
 static void cm_config_pcm_buffer(int index, int dir, cm_pcm_buffer_info_t *info) {
     assert(held && index == PLAY_CODEC_ID && dir == CODEC_OUTPUT);
+    /* Only the DAC owner may rebuild its queues. */
+    assert(output_owner == AUDIO_OUTPUT_OWNER_DOWNLINK);
+    ++pcm_configs;
     assert(info->play_buffer_info.pcm_buffer == downlink_play_buffer);
 }
 static void cm_config_codec(int index, int dir, cm_sound_info_t *info) {
@@ -283,6 +306,8 @@ static void reset(int active_level) {
     downlink_gate_state = AI_OUTPUT_GATE_OPEN;
     now = 0;
     hpout_opened_at = pa_disabled_at = 0;
+    output_owner = AUDIO_OUTPUT_OWNER_NONE;
+    pcm_configs = 0;
 }
 static void assert_gain_and_capture_unchanged(void) {
     assert(codec.reg2d == 31 && codec.reg6 == 255);
@@ -293,6 +318,7 @@ static void begin_downlink(void) {
     assert(start_downlink());
     downlink_starting = 0;
     assert(downlink_codec_started && downlink_enabled);
+    assert(output_owner == AUDIO_OUTPUT_OWNER_DOWNLINK);
     assert(pa_enabled() && !hpout_muted() && !input_muted);
     /* No reply audio yet: HPOUT stays at its floor behind the open PA. */
     assert(output_gate_closed && downlink_gate_state == AI_OUTPUT_GATE_CLOSED);
@@ -316,6 +342,7 @@ static void test_polarity(int active_level) {
         assert(finish_downlink(42));
         assert(!pa_enabled() && hpout_muted() && input_muted);
         assert(!downlink_codec_started && !downlink_enabled);
+        assert(output_owner == AUDIO_OUTPUT_OWNER_NONE);
         assert(play_state == CI_SS_PLAY_STATE_PLAYING_TO_IDLE);
         assert(!output_gate_closed && downlink_gate_state == AI_OUTPUT_GATE_OPEN);
         assert_gain_and_capture_unchanged();
@@ -331,6 +358,7 @@ static void test_polarity(int active_level) {
 
     /* An old STOP must not cut the next wake ding or touch its codec. */
     local_state = SAP_STATE_PLAYING;
+    assert(audio_output_claim(AUDIO_OUTPUT_OWNER_LOCAL));
     audio_play_hw_pa_da_ctl(ENABLE, true);
     int writes = pa_writes, stops = codec_stops;
     int delays = settle_delays;
@@ -342,12 +370,24 @@ static void test_polarity(int active_level) {
     stop_downlink();
     assert(pa_enabled() && !hpout_muted());
     assert(pa_writes == writes && codec_stops == stops);
+    assert(output_owner == AUDIO_OUTPUT_OWNER_LOCAL); /* Stale STOP cannot release it. */
+    audio_output_release(AUDIO_OUTPUT_OWNER_LOCAL); /* Player releases before its callback. */
+    local_state = SAP_STATE_IDLE;
     prompt_player.combination_number = 1;
     prompt_player.combination_index = 1;
     clean_play_queue(); /* Real final local-prompt cleanup closes the PA. */
     assert(!pa_enabled() && hpout_muted() && audio_pa_state == AUDIO_PA_STATE_OFF);
     assert(prompt_player.combination_number == 0 && prompt_player.combination_index == 0);
     assert_gain_and_capture_unchanged();
+
+    /* A prompt rejected or stopped while the downlink owns output must not
+     * close the downlink's PA from the prompt queue cleanup. */
+    begin_downlink();
+    writes = pa_writes;
+    clean_play_queue();
+    assert(pa_enabled() && !hpout_muted() && pa_writes == writes);
+    stop_downlink();
+    assert(!pa_enabled() && output_owner == AUDIO_OUTPUT_OWNER_NONE);
 }
 static void test_failures(void) {
     reset(0);
@@ -390,6 +430,20 @@ static void test_failures(void) {
     discard_error = -1;
     assert(!start_downlink());
     assert(!pa_enabled() && hpout_muted() && !downlink_codec_started);
+    assert(output_owner == AUDIO_OUTPUT_OWNER_NONE); /* Failed START releases the DAC. */
+    discard_error = 0;
+    /* Race: a queued local START claimed the DAC while the player still read
+     * IDLE. The claim, not sap_get_state(), must keep START off its queues. */
+    local_state = SAP_STATE_IDLE;
+    output_owner = AUDIO_OUTPUT_OWNER_LOCAL;
+    local_stop_ok = 0;
+    int configs = pcm_configs, stops_before = stop_requested, writes = pa_writes;
+    assert(!start_downlink());
+    assert(pcm_configs == configs && pa_writes == writes && !downlink_codec_started);
+    assert(stop_requested == stops_before + 1 && output_owner == AUDIO_OUTPUT_OWNER_LOCAL);
+    local_stop_ok = 1;
+    begin_downlink(); /* After the player stops and releases, START proceeds. */
+    stop_downlink();
     /* A failed START cannot leave the next prompt gated. */
     assert(!output_gate_closed && downlink_gate_state == AI_OUTPUT_GATE_OPEN);
 }

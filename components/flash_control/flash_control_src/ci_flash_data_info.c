@@ -285,7 +285,9 @@ uint32_t ci_flash_data_info_init(uint8_t default_model_group_id)
         if(get_partition_table_crc(&partition_table) != partition_table.patitiontablechecksum)
         {
             mprintf("patition table bak err\n");
+            #if CONFIG_CI_LOG_UART /* 0 = log off: no UART to drain */
             UartPollingSenddone((UART_TypeDef*)CONFIG_CI_LOG_UART);
+            #endif
             dpmu_software_reset_system_config();
         }
         

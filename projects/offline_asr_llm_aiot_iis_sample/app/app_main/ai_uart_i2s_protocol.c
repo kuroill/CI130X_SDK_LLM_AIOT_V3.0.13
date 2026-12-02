@@ -27,6 +27,7 @@
 #define AI_UART_MAX_PAYLOAD 48
 #define AI_UART_RX_MAX_PAYLOAD 64
 #define AI_UART_HEARTBEAT_MS 1000
+#define AI_UART_TASK_STACK_WORDS 768
 #define AI_UART_PEER_TIMEOUT_MS 3000
 #define AI_UART_FIRMWARE_INFO_INTERVAL_MS 30000
 #define AI_PLAY_STOP_WAIT_MS 250
@@ -39,6 +40,12 @@
  * DAC queue still holds up to AI_DOWNLINK_PCM_BUFFER_COUNT earlier silent
  * frames, so the ramp completes before the first real sample is audible. */
 #define AI_OUTPUT_GATE_RAMP_FRAMES 3
+/* Fallback only; the root-cause paths are bounded. */
+#define AI_SELF_HEAL_SYS_STALL_MS 10000
+#define AI_SELF_HEAL_PLAYER_STALL_MS 5000
+/* RUNTIME_STARTED retry: an ESP without support ignores the type. */
+#define AI_RUNTIME_STARTED_RETRY_MS 1000
+#define AI_RUNTIME_STARTED_MAX_ATTEMPTS 10
 #define AI_AEC_START_WARN_POLLS \
     ((AI_AEC_START_WARN_MS + AI_UART_TASK_POLL_MS - 1U) / AI_UART_TASK_POLL_MS)
 
@@ -50,6 +57,7 @@
 #define AI_UART_MSG_UPLINK_READY 0x12
 #define AI_UART_MSG_STATE 0x16
 #define AI_UART_MSG_FIRMWARE_INFO 0x18
+#define AI_UART_MSG_RUNTIME_STARTED CI_RUNTIME_STARTED_MESSAGE
 #define AI_UART_MSG_START_DOWNLINK 0x22
 #define AI_UART_MSG_STOP_DOWNLINK 0x23
 #define AI_UART_MSG_SET_VOLUME 0x24
@@ -68,6 +76,98 @@
 #define AI_UART_STATE_DOWNLINK_PLAYING 0x04
 
 static SemaphoreHandle_t send_mutex;
+/* Announces this CI runtime to ESP so it resynchronizes volume and state
+ * without waiting for a peer timeout. Cleared by ESP's ACK (system task). */
+static volatile uint8_t runtime_started_pending;
+static uint8_t runtime_started_payload[CI_RUNTIME_STARTED_PAYLOAD_LEN];
+
+/* Survives a soft or watchdog reset (.no_init is not cleared at startup), not
+ * power loss. magic+check reject garbage, so an unrecorded or wiped note
+ * reports CI_RESTART_REASON_UNKNOWN. */
+#define CI_RESET_NOTE_MAGIC 0x4C52534EU
+typedef struct
+{
+    uint32_t magic;
+    uint32_t reason;
+    uint32_t detail;
+    uint32_t uptime_s;
+    uint32_t check;
+} ci_reset_note_t;
+static ci_reset_note_t ci_reset_note __attribute__((section(".no_init")));
+
+static uint32_t ci_reset_note_check(const ci_reset_note_t *note)
+{
+    return (note->magic ^ 0x9E3779B9U) + note->reason * 0x85EBCA6BU +
+        note->detail * 0xC2B2AE35U + note->uptime_s * 0x27D4EB2FU;
+}
+
+static void ci_reset_note_store(uint32_t reason, uint32_t detail, uint32_t uptime_s)
+{
+    ci_reset_note.magic = CI_RESET_NOTE_MAGIC;
+    ci_reset_note.reason = reason;
+    ci_reset_note.detail = detail;
+    ci_reset_note.uptime_s = uptime_s;
+    ci_reset_note.check = ci_reset_note_check(&ci_reset_note);
+}
+
+static void ci_reset_note_write(uint32_t reason, uint32_t detail, uint32_t uptime_s)
+{
+    taskENTER_CRITICAL();
+    ci_reset_note_store(reason, detail, uptime_s);
+    taskEXIT_CRITICAL();
+}
+
+void ci_reset_note_record(uint8_t reason, uint32_t detail)
+{
+    ci_reset_note_write(reason, detail,
+        (uint32_t)(xTaskGetTickCount() / pdMS_TO_TICKS(1000)));
+}
+
+static void ci_reset_note_refresh_uptime(TickType_t now)
+{
+    uint32_t uptime_s = (uint32_t)(now / pdMS_TO_TICKS(1000));
+    if(uptime_s != ci_reset_note.uptime_s)
+    {
+        ci_reset_note_write(ci_reset_note.reason, ci_reset_note.detail, uptime_s);
+    }
+}
+
+/* Consumes the previous runtime's note and arms this one as UNKNOWN, so any
+ * later unrecorded reset (watchdog, trap) still reports how long it ran. */
+static void ci_reset_note_take(uint8_t *payload)
+{
+    uint32_t reason = CI_RESTART_REASON_POWER_ON;
+    uint32_t detail = 0;
+    uint32_t uptime_s = 0;
+    /* noteValid=0 after an abnormal reset means the bootloader overwrote
+     * .no_init, so no reason can survive; the [HANG] log line still does. */
+    uint8_t note_valid = (CI_RESET_NOTE_MAGIC == ci_reset_note.magic &&
+        ci_reset_note.check == ci_reset_note_check(&ci_reset_note)) ? 1U : 0U;
+    if(RETURN_OK != scu_get_system_reset_state())
+    {
+        reason = CI_RESTART_REASON_UNKNOWN;
+        if(note_valid)
+        {
+            reason = ci_reset_note.reason;
+            detail = ci_reset_note.detail;
+            uptime_s = ci_reset_note.uptime_s;
+            if(CI_RESTART_REASON_POWER_ON == reason)
+            {
+                reason = CI_RESTART_REASON_UNKNOWN;
+            }
+        }
+    }
+    payload[0] = (uint8_t)reason;
+    for(uint8_t i = 0; i < 4; i++)
+    {
+        payload[1 + i] = (uint8_t)(detail >> (8 * i));
+        payload[5 + i] = (uint8_t)(uptime_s >> (8 * i));
+    }
+    mprintf("[AI_UART] runtime start reason=%u detail=0x%08lx previousUptimeS=%lu noteValid=%u\r\n",
+        (unsigned int)reason, (unsigned long)detail, (unsigned long)uptime_s,
+        (unsigned int)note_valid);
+    ci_reset_note_write(CI_RESTART_REASON_UNKNOWN, 0, 0);
+}
 static SemaphoreHandle_t downlink_mutex;
 typedef enum
 {
@@ -323,6 +423,8 @@ static void stop_downlink(void)
             aec_tail_armed = 1;
         }
         downlink_codec_started = 0;
+        /* DMA and PA are off: a local prompt may now claim the DAC. */
+        audio_output_release(AUDIO_OUTPUT_OWNER_DOWNLINK);
     }
     stopped_bytes = downlink_bytes;
     stopped_nonzero_samples = downlink_nonzero_samples;
@@ -732,6 +834,20 @@ static uint8_t start_downlink(void)
             return 0;
         }
     }
+    if(!audio_output_claim(AUDIO_OUTPUT_OWNER_DOWNLINK))
+    {
+        /* A START queued to the local player can be dequeued after the idle
+         * check above; the claim, not the player state, decides ownership. */
+        sap_stop();
+        if(!wait_audio_play_idle(AI_PLAY_STOP_WAIT_MS) ||
+           !audio_output_claim(AUDIO_OUTPUT_OWNER_DOWNLINK))
+        {
+            xSemaphoreGive(downlink_mutex);
+            mprintf("[DOWNLINK] start failed: output owner=%d\r\n",
+                (int)audio_output_current_owner());
+            return 0;
+        }
+    }
 
     /* Local prompts may leave PLAY_CODEC_ID configured for stereo. The ESP wire
      * format stays stereo-duplicate, but the physical DAC/AEC path is mono. */
@@ -890,7 +1006,7 @@ void ai_uart_i2s_handle_command(const ai_uart_i2s_command_t *cmd)
         {
             send_frame(AI_UART_MSG_PONG, cmd->payload, cmd->len);
         }
-        else if(cmd->type != AI_UART_MSG_PONG)
+        else if(cmd->type != AI_UART_MSG_PONG && cmd->type != AI_UART_MSG_ACK)
         {
             send_ack(cmd->seq, AI_UART_ACK_FAILED);
         }
@@ -903,6 +1019,14 @@ void ai_uart_i2s_handle_command(const ai_uart_i2s_command_t *cmd)
         send_frame(AI_UART_MSG_PONG, cmd->payload, cmd->len);
         break;
     case AI_UART_MSG_PONG:
+        break;
+    case AI_UART_MSG_ACK:
+        /* ESP acknowledges only RUNTIME_STARTED; never ACK an ACK. */
+        if(runtime_started_pending && cmd->len >= 2 && AI_UART_ACK_OK == cmd->payload[1])
+        {
+            runtime_started_pending = 0;
+            mprintf("[AI_UART] runtime started acknowledged by esp\r\n");
+        }
         break;
     case AI_UART_MSG_START_DOWNLINK:
         send_ack(cmd->seq, start_downlink() ? AI_UART_ACK_OK : AI_UART_ACK_FAILED);
@@ -997,6 +1121,7 @@ void ai_uart_i2s_handle_command(const ai_uart_i2s_command_t *cmd)
         }
         send_ack(cmd->seq, AI_UART_ACK_OK);
         UartPollingSenddone((UART_TypeDef *)AI_UART_CONTROL_UART);
+        ci_reset_note_record(CI_RESTART_REASON_OTA, 0);
         mprintf("[OTA] enter accepted; software reset into FW_V4 updater\r\n");
         dpmu_software_reset_system_config();
         break;
@@ -1143,6 +1268,460 @@ static void report_aec_runtime(void)
 #endif
 }
 
+/* Stored task names, truncated to configMAX_TASK_NAME_LEN - 1 (15) chars;
+ * xTaskGetHandle matches only the stored form. */
+#define AI_SYSTEM_TASK_NAME "UserTaskManageP"
+#define AI_PLAYER_TASK_NAME "simple-audio-pl"
+static void fault_capture_task_stall(const char *task_name, uint8_t reason, uint32_t stalled_ms);
+
+static void self_heal_reset(const char *reason, const char *task_name, uint8_t note_reason,
+    uint32_t stalled_ms, uint32_t detail)
+{
+    /* The next runtime announces itself with RUNTIME_STARTED, so ESP
+     * resynchronizes without depending on a silence window. */
+    mprintf("[SELF_HEAL] reset reason=%s stalledMs=%lu detail=%lu sap=%d owner=%d\r\n",
+        reason, (unsigned long)stalled_ms, (unsigned long)detail,
+        (int)sap_get_state(), (int)audio_output_current_owner());
+    fault_capture_task_stall(task_name, note_reason, stalled_ms);
+    ci_reset_note_record(note_reason, stalled_ms);
+    dpmu_software_reset_system_config();
+}
+
+static void runtime_started_poll(TickType_t now)
+{
+    static TickType_t last_sent;
+    static uint8_t attempts;
+    if(!runtime_started_pending || link_state != AI_LINK_READY)
+    {
+        return;
+    }
+    if(attempts && (now - last_sent) < pdMS_TO_TICKS(AI_RUNTIME_STARTED_RETRY_MS))
+    {
+        return;
+    }
+    if(attempts >= AI_RUNTIME_STARTED_MAX_ATTEMPTS)
+    {
+        runtime_started_pending = 0;
+        mprintf("[AI_UART] runtime started unacknowledged attempts=%u\r\n", (unsigned int)attempts);
+        return;
+    }
+    attempts++;
+    last_sent = now;
+    send_frame(AI_UART_MSG_RUNTIME_STARTED, runtime_started_payload, sizeof(runtime_started_payload));
+}
+
+/* Fallback supervisor on the heartbeat task (it shares no lock with the
+ * system or player task). It should never fire: every wait on those tasks'
+ * playback paths is bounded. A reset is the last resort for an unknown wedge
+ * that would otherwise keep PING alive while conversations silently fail. */
+static void self_heal_poll(TickType_t now)
+{
+    static uint8_t primed;
+    static uint32_t sys_received;
+    static TickType_t sys_progress_tick;
+    static uint32_t sap_loops;
+    static TickType_t sap_progress_tick;
+    uint32_t received;
+    uint32_t pending;
+    uint32_t loops = sap_progress_count();
+
+    sys_msg_progress(&received, &pending);
+    if(!primed || received != sys_received || 0U == pending)
+    {
+        sys_received = received;
+        sys_progress_tick = now;
+    }
+    if(!primed || loops != sap_loops || SAP_STATE_IDLE == sap_get_state())
+    {
+        sap_loops = loops;
+        sap_progress_tick = now;
+    }
+    primed = 1;
+    if((now - sys_progress_tick) >= pdMS_TO_TICKS(AI_SELF_HEAL_SYS_STALL_MS))
+    {
+        self_heal_reset("system_task_stalled", AI_SYSTEM_TASK_NAME, CI_RESTART_REASON_SYSTEM_STALL,
+            (uint32_t)((now - sys_progress_tick) * portTICK_PERIOD_MS), pending);
+    }
+    if((now - sap_progress_tick) >= pdMS_TO_TICKS(AI_SELF_HEAL_PLAYER_STALL_MS))
+    {
+        self_heal_reset("local_player_stalled", AI_PLAYER_TASK_NAME, CI_RESTART_REASON_PLAYER_STALL,
+            (uint32_t)((now - sap_progress_tick) * portTICK_PERIOD_MS), loops);
+    }
+}
+
+/* IWDG pre-reset capture. The watchdog raises its interrupt at the first
+ * timeout and resets the chip at the second unless the interrupt is cleared,
+ * and clearing it is feeding, so this handler never clears it: the reset still
+ * follows one timeout later. Level 7 is above the FreeRTOS critical-section
+ * threshold (6), so it runs while a task spins inside a critical section or an
+ * interrupt storm starves every task. A CPU trap runs with global interrupts
+ * off and escapes it, so ci_trap_hook below reports traps itself; a silent
+ * reset with neither capture means a stalled bus. It also sends
+ * FAULT_CAPTURED kind=watchdog to ESP. No FreeRTOS API that masks interrupts
+ * is used here. */
+#if CONFIG_CI_LOG_UART
+static void hang_put_str(const char *text)
+{
+    while(*text)
+    {
+        UartPollingSenddata((UART_TypeDef *)CONFIG_CI_LOG_UART, *text++);
+    }
+}
+
+static void hang_put_hex(const char *label, uint32_t value)
+{
+    static const char digits[] = "0123456789abcdef";
+    hang_put_str(label);
+    hang_put_str("0x");
+    for(int shift = 28; shift >= 0; shift -= 4)
+    {
+        UartPollingSenddata((UART_TypeDef *)CONFIG_CI_LOG_UART, digits[(value >> shift) & 0xfU]);
+    }
+}
+#endif
+
+/* FAULT_CAPTURED (0x1D) to ESP from exception context: no lock, no FreeRTOS
+ * API, polled UART1. A task may have been mid send_frame, so the frame goes
+ * out three times with one seq; ESP's parser resyncs on a later copy. */
+#define AI_FAULT_FRAME_COPIES 3U
+/* Payload words after kind; see CI_FAULT_CAPTURED_MESSAGE. */
+enum
+{
+    FAULT_W_PC = 0, FAULT_W_RA, FAULT_W_SP, FAULT_W_MCAUSE, FAULT_W_MTVAL,
+    FAULT_W_MDCAUSE, FAULT_W_A0, FAULT_W_A1, FAULT_W_A2, FAULT_W_S0,
+    FAULT_W_CALLER0, FAULT_W_COUNT = FAULT_W_CALLER0 + 4
+};
+/* Register frame pushed by trap_entry and by the context switch
+ * (eclic_msip_handler/vPortYield; a switched-out task's pxTopOfStack points
+ * at one): 0x110 bytes, words ra=1, sp(frame)=2, interrupted sp-4=3 (trap
+ * only), s0=8, a0..a2=10..12, mepc=33, mcause=35. */
+#define AI_REG_FRAME_BYTES 0x110U
+#define AI_REG_RA 1
+#define AI_REG_PRE_SP 3
+#define AI_REG_S0 8
+#define AI_REG_A0 10
+#define AI_REG_MEPC 33
+#define AI_REG_MCAUSE 35
+_Static_assert(CI_FAULT_CAPTURED_PAYLOAD_LEN == 1 + 4 * FAULT_W_COUNT, "fault payload layout");
+
+static void fault_put_u32(uint8_t *dst, uint32_t value)
+{
+    for(uint8_t i = 0; i < 4; i++)
+    {
+        dst[i] = (uint8_t)(value >> (8 * i));
+    }
+}
+
+static void fault_send_captured(uint8_t kind, const uint32_t words[FAULT_W_COUNT])
+{
+    uint8_t frame[7 + CI_FAULT_CAPTURED_PAYLOAD_LEN + 1];
+    frame[0] = AI_UART_SOF0;
+    frame[1] = AI_UART_SOF1;
+    frame[2] = AI_UART_PROTOCOL_VERSION;
+    frame[3] = CI_FAULT_CAPTURED_MESSAGE;
+    frame[4] = tx_seq++;
+    frame[5] = CI_FAULT_CAPTURED_PAYLOAD_LEN;
+    frame[6] = 0;
+    frame[7] = kind;
+    for(uint8_t i = 0; i < FAULT_W_COUNT; i++)
+    {
+        fault_put_u32(&frame[8 + 4 * i], words[i]);
+    }
+    frame[sizeof(frame) - 1] = crc8(&frame[2], (uint16_t)(sizeof(frame) - 3));
+    for(uint8_t copy = 0; copy < AI_FAULT_FRAME_COPIES; copy++)
+    {
+        for(uint16_t i = 0; i < sizeof(frame); i++)
+        {
+            UartPollingSenddata((UART_TypeDef *)AI_UART_CONTROL_UART, frame[i]);
+        }
+    }
+    UartPollingSenddone((UART_TypeDef *)AI_UART_CONTROL_UART);
+}
+
+/* Code ranges as the SDK stack tracer (ci130x_handlers.c get_caller). */
+extern char _data;
+extern char heap_end;
+static bool fault_is_code(uint32_t addr)
+{
+    return 0 == (addr & 1U) &&
+        ((addr > 0x1f000000U && addr < 0x1f020000U) ||
+         (addr > 0x1ff51000U && addr < (uint32_t)(uintptr_t)&_data));
+}
+
+/* A return address follows jal/jalr or c.jal/c.jalr. Halfword reads only:
+ * a misaligned word load would trap again inside the trap hook. */
+static bool fault_is_return_address(uint32_t ret)
+{
+    if(!fault_is_code(ret) || !fault_is_code(ret - 4U))
+    {
+        return false;
+    }
+    uint16_t low = *(volatile const uint16_t *)(uintptr_t)(ret - 4U);
+    uint16_t compressed = *(volatile const uint16_t *)(uintptr_t)(ret - 2U);
+    if(0x3U == (low & 0x3U) && (0x6fU == (low & 0x7fU) || 0x67U == (low & 0x7fU)))
+    {
+        return true;
+    }
+    return 0x2001U == (compressed & 0xe003U) ||
+        (0x9002U == (compressed & 0xf07fU) && 0 != ((compressed >> 7) & 0x1fU));
+}
+
+/* Word-aligned and inside [_data, heap_end): task stacks, the main stack
+ * and the heap. A corrupt pointer is reported, never dereferenced. */
+static bool fault_is_ram(uint32_t addr, uint32_t bytes)
+{
+    uint32_t low = (uint32_t)(uintptr_t)&_data;
+    uint32_t high = (uint32_t)(uintptr_t)&heap_end;
+    return 0 == (addr & 3U) && addr >= low && addr < high && bytes <= high - addr;
+}
+
+/* First four return addresses at or above sp, other than ra. */
+#define AI_FAULT_STACK_SCAN_BYTES 1024U
+static void fault_scan_callers(uint32_t sp, uint32_t ra, uint32_t callers[4])
+{
+    uint8_t found = 0;
+    for(uint8_t i = 0; i < 4; i++)
+    {
+        callers[i] = 0;
+    }
+    if(!fault_is_ram(sp, 4))
+    {
+        return;
+    }
+    uint32_t high = (uint32_t)(uintptr_t)&heap_end;
+    uint32_t end = (high - sp > AI_FAULT_STACK_SCAN_BYTES) ? sp + AI_FAULT_STACK_SCAN_BYTES : high;
+    for(uint32_t at = sp; at < end && found < 4; at += 4U)
+    {
+        uint32_t value = *(volatile const uint32_t *)(uintptr_t)at;
+        if(value != ra && fault_is_return_address(value))
+        {
+            callers[found++] = value;
+        }
+    }
+}
+
+/* Fills pc, ra, a0..a2, s0 and the callers from a register frame whose
+ * interrupted stack pointer is sp. */
+static void fault_words_from_frame(const uint32_t *regs, uint32_t sp, uint32_t words[FAULT_W_COUNT])
+{
+    words[FAULT_W_PC] = regs[AI_REG_MEPC];
+    words[FAULT_W_RA] = regs[AI_REG_RA];
+    words[FAULT_W_SP] = sp;
+    words[FAULT_W_A0] = regs[AI_REG_A0];
+    words[FAULT_W_A1] = regs[AI_REG_A0 + 1];
+    words[FAULT_W_A2] = regs[AI_REG_A0 + 2];
+    words[FAULT_W_S0] = regs[AI_REG_S0];
+    fault_scan_callers(sp, regs[AI_REG_RA], &words[FAULT_W_CALLER0]);
+}
+
+#if CONFIG_CI_LOG_UART
+static void fault_log_words(const char *head, const char *task, const uint32_t words[FAULT_W_COUNT])
+{
+    static const char *const names[FAULT_W_COUNT] = {
+        " pc=", " ra=", " sp=", " mcause=", " mtval=", " mdcause=", " a0=", " a1=",
+        " a2=", " s0=", " caller0=", " caller1=", " caller2=", " caller3=",
+    };
+    hang_put_str(head);
+    hang_put_str(" task=");
+    hang_put_str(task ? task : "none");
+    for(uint8_t i = 0; i < FAULT_W_COUNT; i++)
+    {
+        hang_put_hex(names[i], words[i]);
+    }
+    hang_put_str("\r\n");
+    UartPollingSenddone((UART_TypeDef *)CONFIG_CI_LOG_UART);
+}
+#endif
+
+/* Every CPU trap and NMI (system/ci130x_handlers.c). The SDK handler after it
+ * prints nothing in release builds and spins with interrupts off until the
+ * watchdog; instead report to ESP, log, record the note and reset at once.
+ * trap_entry switches a task's trap onto the main stack, so the task's own
+ * stack is the saved pre-trap sp (word 3, +4 for the t0 it pushed first).
+ * A trap inside this hook skips straight to the reset. */
+static volatile uint8_t fault_trap_entered;
+void ci_trap_hook(const uint32_t *regs)
+{
+    if(!fault_trap_entered)
+    {
+        fault_trap_entered = 1;
+        uint32_t words[FAULT_W_COUNT] = {0};
+        fault_words_from_frame(regs, regs[AI_REG_PRE_SP] + 4U, words);
+        words[FAULT_W_MCAUSE] = regs[AI_REG_MCAUSE];
+        words[FAULT_W_MTVAL] = (uint32_t)read_csr(0x343);
+        words[FAULT_W_MDCAUSE] = (uint32_t)read_csr(0x7c9);
+        fault_send_captured(CI_FAULT_KIND_TRAP, words);
+        ci_reset_note_store(CI_RESTART_REASON_TRAP, words[FAULT_W_PC],
+            (uint32_t)(xTaskGetTickCount() / pdMS_TO_TICKS(1000)));
+#if CONFIG_CI_LOG_UART
+        fault_log_words("\r\n[FAULT] trap", pcTaskGetName(NULL), words);
+#endif
+    }
+    dpmu_software_reset_system_config();
+    for(;;)
+    {
+    }
+}
+
+/* Self-heal stall: where the stalled task is parked. Runs on the heartbeat
+ * task, so that task is switched out and its pxTopOfStack (first TCB word)
+ * points at its saved register frame. Polled UART1 without send_mutex: the
+ * stalled task may be the one holding it. */
+static void fault_capture_task_stall(const char *task_name, uint8_t reason, uint32_t stalled_ms)
+{
+    uint32_t words[FAULT_W_COUNT] = {0};
+    TaskHandle_t task = xTaskGetHandle(task_name);
+    uint32_t frame = task ? *(volatile const uint32_t *)task : 0U;
+    words[FAULT_W_MCAUSE] = reason;
+    words[FAULT_W_MTVAL] = stalled_ms;
+    if(fault_is_ram(frame, AI_REG_FRAME_BYTES))
+    {
+        fault_words_from_frame((const uint32_t *)(uintptr_t)frame, frame + AI_REG_FRAME_BYTES, words);
+    }
+    else
+    {
+        words[FAULT_W_SP] = frame;
+    }
+    fault_send_captured(CI_FAULT_KIND_TASK_STALL, words);
+#if CONFIG_CI_LOG_UART
+    fault_log_words("\r\n[FAULT] stall", task_name, words);
+#endif
+}
+
+/* configCHECK_FOR_STACK_OVERFLOW: called from vTaskSwitchContext (interrupt
+ * or critical-section context) when the task being switched out touched its
+ * stack limit. Its stack has already overrun the neighbouring heap block, so
+ * report the task by name and reset before the corruption is used. */
+void vApplicationStackOverflowHook(TaskHandle_t task, char *name)
+{
+    uint32_t words[FAULT_W_COUNT] = {0};
+    uint32_t frame = task ? *(volatile const uint32_t *)task : 0U;
+    char padded[16] = {0};
+    for(uint8_t i = 0; i < sizeof(padded) && name && name[i]; i++)
+    {
+        padded[i] = name[i];
+    }
+    if(fault_is_ram(frame, AI_REG_FRAME_BYTES))
+    {
+        fault_words_from_frame((const uint32_t *)(uintptr_t)frame, frame + AI_REG_FRAME_BYTES, words);
+    }
+    words[FAULT_W_SP] = frame;
+    memcpy(&words[FAULT_W_A0], padded, sizeof(padded));
+    fault_send_captured(CI_FAULT_KIND_STACK_OVERFLOW, words);
+    ci_reset_note_store(CI_RESTART_REASON_STACK_OVERFLOW, words[FAULT_W_A0],
+        (uint32_t)(xTaskGetTickCount() / pdMS_TO_TICKS(1000)));
+#if CONFIG_CI_LOG_UART
+    fault_log_words("\r\n[FAULT] stack_overflow", padded, words);
+#endif
+    dpmu_software_reset_system_config();
+    for(;;)
+    {
+    }
+}
+
+/* Least stack headroom per task, logged once a minute so a task near its
+ * limit shows up before it overflows. */
+#define AI_STACK_REPORT_MS 60000U
+#define AI_STACK_REPORT_TASKS 24U
+#define AI_STACK_REPORT_LOWEST 4U
+static void stack_headroom_poll(TickType_t now)
+{
+    static TickType_t last;
+    static TaskStatus_t tasks[AI_STACK_REPORT_TASKS];
+    if(last && (now - last) < pdMS_TO_TICKS(AI_STACK_REPORT_MS))
+    {
+        return;
+    }
+    last = now ? now : 1;
+    UBaseType_t count = uxTaskGetSystemState(tasks, AI_STACK_REPORT_TASKS, NULL);
+    if(0 == count)
+    {
+        mprintf("[STACK] unavailable tasks>%u\r\n", (unsigned int)AI_STACK_REPORT_TASKS);
+        return;
+    }
+    for(UBaseType_t i = 0; i < count; i++)
+    {
+        for(UBaseType_t j = i + 1; j < count; j++)
+        {
+            if(tasks[j].usStackHighWaterMark < tasks[i].usStackHighWaterMark)
+            {
+                TaskStatus_t swap = tasks[i];
+                tasks[i] = tasks[j];
+                tasks[j] = swap;
+            }
+        }
+    }
+    mprintf("[STACK] tasks=%u lowestFreeWords", (unsigned int)count);
+    for(UBaseType_t i = 0; i < count && i < AI_STACK_REPORT_LOWEST; i++)
+    {
+        mprintf(" %s=%u", tasks[i].pcTaskName, (unsigned int)tasks[i].usStackHighWaterMark);
+    }
+    mprintf("\r\n");
+}
+
+static volatile uint8_t hang_captured;
+static volatile TickType_t hang_capture_tick;
+
+void IWDG_IRQHandler(void)
+{
+    /* The line stays asserted until fed or reset; mask it so it fires once. */
+    eclic_irq_disable(IWDG_IRQn);
+    if(hang_captured)
+    {
+        return;
+    }
+    uint32_t pc = (uint32_t)read_csr(mepc);
+    uint32_t cause = (uint32_t)read_csr(mcause);
+    TickType_t now = xTaskGetTickCount();
+    hang_capture_tick = now;
+    hang_captured = 1;
+    ci_reset_note_store(CI_RESTART_REASON_WATCHDOG, pc,
+        (uint32_t)(now / pdMS_TO_TICKS(1000)));
+    uint32_t words[FAULT_W_COUNT] = {0};
+    words[FAULT_W_PC] = pc;
+    words[FAULT_W_MCAUSE] = cause;
+    fault_send_captured(CI_FAULT_KIND_WATCHDOG, words);
+#if CONFIG_CI_LOG_UART
+    const char *task = pcTaskGetName(NULL);
+    hang_put_str("\r\n[HANG] iwdg");
+    hang_put_hex(" pc=", pc);
+    hang_put_hex(" mcause=", cause);
+    hang_put_hex(" tick=", (uint32_t)now);
+    hang_put_str(" task=");
+    hang_put_str(task ? task : "none");
+    hang_put_hex(" sap=", (uint32_t)sap_get_state());
+    hang_put_hex(" sapLoops=", sap_progress_count());
+    hang_put_hex(" outOwner=", (uint32_t)audio_output_current_owner());
+    hang_put_hex(" link=", (uint32_t)link_state);
+    hang_put_hex(" state=", (uint32_t)current_state);
+    hang_put_hex(" downlink=", (uint32_t)downlink_enabled);
+    hang_put_str("\r\n");
+#endif
+}
+
+/* A stall shorter than the second timeout lets the feeder recover: no reset
+ * follows. Re-arm, and drop the watchdog note so a later unrelated reset is
+ * not blamed on this PC. Runs on the heartbeat task, so only after recovery. */
+#define AI_HANG_RECOVERED_MS 6000
+static void hang_capture_poll(TickType_t now)
+{
+    if(hang_captured && (now - hang_capture_tick) >= pdMS_TO_TICKS(AI_HANG_RECOVERED_MS))
+    {
+        mprintf("[HANG] recovered without reset stalledSinceTick=%lu\r\n",
+            (unsigned long)hang_capture_tick);
+        ci_reset_note_write(CI_RESTART_REASON_UNKNOWN, 0,
+            (uint32_t)(now / pdMS_TO_TICKS(1000)));
+        hang_captured = 0;
+        eclic_irq_enable(IWDG_IRQn);
+    }
+}
+
+static void hang_capture_init(void)
+{
+    eclic_irq_set_priority(IWDG_IRQn, 7, 0);
+    eclic_irq_enable(IWDG_IRQn);
+}
+
 static void heartbeat_task(void *arg)
 {
     TickType_t last_ping = 0;
@@ -1151,6 +1730,13 @@ static void heartbeat_task(void *arg)
     for(;;)
     {
         TickType_t now = xTaskGetTickCount();
+        self_heal_poll(now);
+        runtime_started_poll(now);
+        hang_capture_poll(now);
+        if(!hang_captured)
+        {
+            ci_reset_note_refresh_uptime(now);
+        }
         if((now - last_ping) >= pdMS_TO_TICKS(AI_UART_HEARTBEAT_MS))
         {
             last_ping = now;
@@ -1186,6 +1772,7 @@ static void heartbeat_task(void *arg)
         }
         audio_pre_rslt_request_start();
         report_aec_runtime();
+        stack_headroom_poll(now);
 #if USE_AUDIO_UPLOAD_BY_IIS
         audio_pre_rslt_report_diagnostics();
 #endif
@@ -1204,10 +1791,15 @@ void ai_uart_i2s_protocol_init(void)
     mprintf("[DOWNLINK_GUARD] version=1 rx=owned_copy dac=nonblocking_retry fault_owner=system resetState=%d\r\n",
         (int)scu_get_system_reset_state());
     BaseType_t task_created;
+    ci_reset_note_take(runtime_started_payload);
+    runtime_started_pending = 1;
+    hang_capture_init();
     send_mutex = xSemaphoreCreateMutex();
     downlink_mutex = xSemaphoreCreateMutex();
     CI_ASSERT(send_mutex && downlink_mutex, "ai uart resources\r\n");
-    task_created = xTaskCreate(heartbeat_task, "ai_uart", 384, NULL, 3, NULL);
+    /* 768 words: besides the link it runs the playback diagnostics (report
+     * copy, 257-byte hex line, 19-argument ROM vsnprintf). */
+    task_created = xTaskCreate(heartbeat_task, "ai_uart", AI_UART_TASK_STACK_WORDS, NULL, 3, NULL);
     CI_ASSERT(pdPASS == task_created, "ai uart task\r\n");
     /* Keep local prompt decode/playback (priority 4) ahead of the continuous I2S drain.
      * During ESP downlink the local player is idle, so priority 3 still owns the raw feed. */

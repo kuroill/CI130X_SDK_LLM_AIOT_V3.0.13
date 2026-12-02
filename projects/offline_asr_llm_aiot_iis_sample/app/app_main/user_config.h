@@ -99,7 +99,7 @@ chipintelli提供的部分开发板和模组，可以通过下面的宏选择，
 #define CONFIG_CI_LOG_UART                        0//HAL_UART1_BASE  //配置log输出使用的串口，请勿与protocol共用同一个串口
 #else
 //**通讯串口配置
-#define CONFIG_CI_LOG_UART             HAL_UART0_BASE  //配置log输出使用的串口，请勿与protocol共用同一个串口
+#define CONFIG_CI_LOG_UART             0  //关闭CI日志；调试时改回HAL_UART0_BASE。配置log输出使用的串口，请勿与protocol共用同一个串口
 
 // Lenwell ESP32 control link. UART1 carries control frames; IIS0 carries PCM.
 #define AI_UART_CONTROL_EN             1

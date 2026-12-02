@@ -77,7 +77,9 @@ int check_ota_finish(void)
     if (!verify_partition_table(&partition_table))
     {
         mprintf("patition table err...\n");
+        #if CONFIG_CI_LOG_UART /* 0 = log off: no UART to drain */
         UartPollingSenddone((UART_TypeDef*)CONFIG_CI_LOG_UART);
+        #endif
         dpmu_software_reset_system_config();
     }
     else

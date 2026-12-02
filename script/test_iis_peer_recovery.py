@@ -512,6 +512,16 @@ static int persist_ota_mcu_status(int status) { return 1; }
 static void UartPollingSenddone(UART_TypeDef *p) {}
 static void dpmu_software_reset_system_config(void) {}
 static void report_aec_runtime(void) {}
+/* The fallback supervisor and RUNTIME_STARTED retry have their own test. */
+static volatile uint8_t runtime_started_pending;
+static void self_heal_poll(TickType_t t) { (void)t; }
+static void runtime_started_poll(TickType_t t) { (void)t; }
+static void ci_reset_note_refresh_uptime(TickType_t t) { (void)t; }
+static volatile uint8_t hang_captured;
+static void hang_capture_poll(TickType_t t) { (void)t; }
+static void stack_headroom_poll(TickType_t t) { (void)t; }
+static void ci_reset_note_record(uint8_t r, uint32_t d) { (void)r; (void)d; }
+void change_asr_wakeup_word(void) {}
 void ai_uart_i2s_handle_timeout(void);
 static int send_msg_to_sys_task(sys_msg_t *event, void *w) {
     assert(event->msg_type==SYS_MSG_TYPE_AI_UART_TIMEOUT);
@@ -537,6 +547,12 @@ int main(void) {
     ai_uart_i2s_command_t ping={.type=AI_UART_MSG_PING,.len=3};
     ai_uart_i2s_command_t start={.type=AI_UART_MSG_START_DOWNLINK};
     now=100; ai_uart_i2s_handle_command(&pong); assert(ai_uart_i2s_peer_ready());
+    /* ESP ACK(OK) ends the RUNTIME_STARTED announcement; a failed ACK does not. */
+    runtime_started_pending=1; last_ack=-1;
+    ai_uart_i2s_command_t bad_ack={.type=AI_UART_MSG_ACK,.len=2,.payload={1,AI_UART_ACK_FAILED}};
+    ai_uart_i2s_handle_command(&bad_ack); assert(runtime_started_pending && last_ack==-1);
+    ai_uart_i2s_command_t ok_ack={.type=AI_UART_MSG_ACK,.len=2,.payload={1,AI_UART_ACK_OK}};
+    ai_uart_i2s_handle_command(&ok_ack); assert(!runtime_started_pending && last_ack==-1);
     /* Removed 0x2A wake-prompt policy from older ESP firmware: unsupported. */
     ai_uart_i2s_command_t policy={.type=0x2A,.len=1,.payload={1}};
     ai_uart_i2s_handle_command(&policy);
@@ -553,6 +569,9 @@ int main(void) {
     ai_uart_i2s_handle_command(&ping);
     assert(pong_count==1 && link_state==AI_LINK_STOPPING);
     ai_uart_i2s_handle_command(&start); assert(last_ack==AI_UART_ACK_FAILED && !start_count);
+    /* An ESP ACK is never answered, even while cleanup owns the link. */
+    ai_uart_i2s_command_t esp_ack={.type=AI_UART_MSG_ACK,.len=2,.payload={7,AI_UART_ACK_OK}};
+    last_ack=-1; ai_uart_i2s_handle_command(&esp_ack); assert(last_ack==-1);
     audio_result=1; ai_uart_i2s_handle_command(&pong);
     assert(link_state==AI_LINK_READY && audio_start_count==2 && firmware_count==2);
     deliver(); assert(link_state==AI_LINK_READY); /* old queued event cannot stop new epoch */

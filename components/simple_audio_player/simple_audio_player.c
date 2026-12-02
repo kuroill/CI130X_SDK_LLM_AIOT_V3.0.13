@@ -17,6 +17,7 @@
 #include "status_share.h"
 #include "cias_aiot_protocol.h"
 #include "cias_network_msg_protocol.h"
+#include "ci_assert.h"
 #if NET_AUDIO_PLAY_BY_G722
 #define SAP_SOURCE_DATA_BUF_SIZE 160
 #elif NET_AUDIO_PLAY_BY_PCM
@@ -34,6 +35,13 @@
 #define AUDIO_PLAY_PA_SETTLE_MS 100U
 /* Allow the HPOUT/coupling network to settle behind the disabled PA. */
 #define AUDIO_PLAY_HPOUT_SETTLE_MS 20U
+/* Every local-player wait is bounded. A codec that stops returning buffers must
+ * end this prompt, not hold the player task (and its callers) forever. */
+#define SAP_PCM_BUFFER_WAIT_MS 500U
+#define SAP_DRAIN_WAIT_MS 1000U
+#define SAP_STOP_PRESTART_WAIT_MS 300U
+#define SAP_MSG_SEND_WAIT_MS 200U
+#define AUDIO_OUTPUT_ARBITER_WAIT_MS 500U
 SemaphoreHandle_t fetch_sem =NULL;
 extern CiasAiotFuncParamTypedef gCiasAiotFuncParam;
 extern CiasAiotRunParamTypedef gCiasAiotRunParam;
@@ -85,6 +93,7 @@ typedef struct
     uint32_t diagnostic_pcm_peak;
     uint32_t diagnostic_pcm_clipped;
     bool flash_prompt_eof;
+    bool output_owned;              /* This prompt holds AUDIO_OUTPUT_OWNER_LOCAL. */
     // uint32_t source_frame_size;
     uint32_t frame_pcm_size;
     // uint32_t total_pcm_size;
@@ -160,9 +169,79 @@ static audio_pa_state_t audio_pa_state = AUDIO_PA_STATE_UNKNOWN;
  *
  * @return int 1: successed; not 1: failed.
  */
+static SemaphoreHandle_t audio_output_mutex;
+static volatile uint32_t sap_loop_count;
+static volatile audio_output_owner_t audio_output_owner = AUDIO_OUTPUT_OWNER_NONE;
+
 int sap_init(void)
 {
+    /* Created before the scheduler and before ai_uart_i2s_protocol_init. */
+    audio_output_mutex = xSemaphoreCreateMutex();
+    CI_ASSERT(audio_output_mutex, "audio output arbiter\r\n");
     return (int)xTaskCreate(task_simple_audio_player, "simple-audio-player", 512, 0, 4, NULL);
+}
+
+bool audio_output_claim(audio_output_owner_t owner)
+{
+    bool claimed = false;
+    if (pdTRUE != xSemaphoreTake(audio_output_mutex, pdMS_TO_TICKS(AUDIO_OUTPUT_ARBITER_WAIT_MS)))
+    {
+        mprintf("[AUDIO_OUT] claim timeout owner=%d current=%d\r\n", (int)owner, (int)audio_output_owner);
+        return false;
+    }
+    if (AUDIO_OUTPUT_OWNER_NONE == audio_output_owner)
+    {
+        audio_output_owner = owner;
+        claimed = true;
+    }
+    xSemaphoreGive(audio_output_mutex);
+    return claimed;
+}
+
+void audio_output_release(audio_output_owner_t owner)
+{
+    /* Never skip a release on timeout: the owner field is the only state, and
+     * only its holder writes NONE, so the write is safe without the mutex. */
+    BaseType_t locked = xSemaphoreTake(audio_output_mutex, pdMS_TO_TICKS(AUDIO_OUTPUT_ARBITER_WAIT_MS));
+    if (owner == audio_output_owner)
+    {
+        audio_output_owner = AUDIO_OUTPUT_OWNER_NONE;
+    }
+    if (pdTRUE == locked)
+    {
+        xSemaphoreGive(audio_output_mutex);
+    }
+}
+
+uint32_t sap_progress_count(void)
+{
+    return sap_loop_count;
+}
+
+audio_output_owner_t audio_output_current_owner(void)
+{
+    return audio_output_owner;
+}
+
+void audio_play_idle_pa_off(bool is_control_pa)
+{
+    /* A rejected or stopped prompt completes while the ESP downlink may own the
+     * PA. Holding the arbiter keeps a downlink claim from interleaving between
+     * the owner check and the PA write. */
+    if (pdTRUE != xSemaphoreTake(audio_output_mutex, pdMS_TO_TICKS(AUDIO_OUTPUT_ARBITER_WAIT_MS)))
+    {
+        mprintf("[AUDIO_OUT] idle pa_off skipped reason=arbiter_timeout\r\n");
+        return;
+    }
+    if (AUDIO_OUTPUT_OWNER_DOWNLINK == audio_output_owner)
+    {
+        mprintf("[AUDIO_OUT] idle pa_off skipped owner=downlink\r\n");
+    }
+    else
+    {
+        audio_play_hw_pa_da_ctl(DISABLE, is_control_pa);
+    }
+    xSemaphoreGive(audio_output_mutex);
 }
 
 /**
@@ -237,7 +316,9 @@ void sap_stop()
     #endif
     sap_msg_t msg;
     msg.msg_id = SAP_MSG_STOP_PLAY;
-    while (sap_info.decode_frame_count < 8 && sap_info.state != SAP_STATE_IDLE)
+    TickType_t wait_started = xTaskGetTickCount();
+    while (sap_info.decode_frame_count < 8 && sap_info.state != SAP_STATE_IDLE &&
+           (xTaskGetTickCount() - wait_started) < pdMS_TO_TICKS(SAP_STOP_PRESTART_WAIT_MS))
     {
         vTaskDelay(1);
     }
@@ -463,7 +544,11 @@ static void sap_send_msg(sap_msg_t *msg, BaseType_t *xHigherPriorityTaskWoken)
     }
     else
     {
-        xQueueSend(sap_info.msg_queue, msg, portMAX_DELAY);
+        if (pdTRUE != xQueueSend(sap_info.msg_queue, msg, pdMS_TO_TICKS(SAP_MSG_SEND_WAIT_MS)))
+        {
+            mprintf("[LOCAL_PLAY] msg dropped id=%d reason=queue_full state=%d\r\n",
+                (int)msg->msg_id, (int)sap_info.state);
+        }
     }
 }
 
@@ -498,6 +583,15 @@ static int sap_start_play_inner(sap_msg_t *msg)
     // uint8_t *tmp_buf;
     do
     {
+        /* Claim before any decoder, PA or PCM-queue change. A START queued
+         * before the ESP downlink claimed the DAC is skipped, not mixed in. */
+        sap_info.output_owned = audio_output_claim(AUDIO_OUTPUT_OWNER_LOCAL);
+        if (!sap_info.output_owned)
+        {
+            mprintf("[LOCAL_PLAY] start rejected owner=%d\r\n", (int)audio_output_current_owner());
+            ret = -7;
+            break;
+        }
         // 搜索解码器
         sap_info.cur_decoder = NULL;
         for (audio_decoder_interface_t *decoder = sap_info.decoder_chain; decoder; decoder = decoder->next)
@@ -692,8 +786,16 @@ static int sap_start_play_inner(sap_msg_t *msg)
 
 static void wait_codec_play_finish()
 {
+    TickType_t wait_started = xTaskGetTickCount();
     while (cm_get_codec_empty_buffer_number(PLAY_CODEC_ID, CODEC_OUTPUT) < SAP_PCM_BUF_COUNT - 1)
     {
+        if ((xTaskGetTickCount() - wait_started) >= pdMS_TO_TICKS(SAP_DRAIN_WAIT_MS))
+        {
+            /* cm_stop_codec reclaims the DMA-owned buffers. */
+            mprintf("[LOCAL_PLAY] drain timeout empty=%d expected=%d\r\n",
+                cm_get_codec_empty_buffer_number(PLAY_CODEC_ID, CODEC_OUTPUT), SAP_PCM_BUF_COUNT - 1);
+            return;
+        }
         vTaskDelay(1);
     }
 }
@@ -837,7 +939,14 @@ static int sap_decode_one_frame(void)
         }
     }
 
-    cm_get_pcm_buffer(PLAY_CODEC_ID, &pcm_buf, portMAX_DELAY);
+    cm_get_pcm_buffer(PLAY_CODEC_ID, &pcm_buf, pdMS_TO_TICKS(SAP_PCM_BUFFER_WAIT_MS));
+    if (0 == pcm_buf)
+    {
+        /* The DAC stopped returning buffers; end this prompt (no voice-ID ack). */
+        mprintf("[LOCAL_PLAY] output stalled waitMs=%u frames=%lu\r\n",
+            (unsigned int)SAP_PCM_BUFFER_WAIT_MS, (unsigned long)sap_info.decode_frame_count);
+        return 0;
+    }
     int32_t err = sap_info.cur_decoder->decode_one_frame(sap_info.decoder_handle, &sap_info.source_data_buf[sap_info.source_buf_offset], &bytes_left, (void *)pcm_buf, 0); // Decode a frame.
    // ci_logwarn(LOG_AUDIO_PLAY, "audio decorde err %d,bytes_left %d\n", err, bytes_left);
     #if NET_AUDIO_PLAY_BY_MP3
@@ -857,7 +966,7 @@ static int sap_decode_one_frame(void)
             /* ESP scales streamed downlink PCM before I2S. Only local/simple-player
              * decoded PCM uses the CI prompt ratio. */
             audio_play_apply_local_pcm_gain((void *)pcm_buf, sap_info.frame_pcm_size);
-            cm_write_codec(PLAY_CODEC_ID, (void *)pcm_buf, portMAX_DELAY);
+            cm_write_codec(PLAY_CODEC_ID, (void *)pcm_buf, pdMS_TO_TICKS(SAP_PCM_BUFFER_WAIT_MS));
         }
         else
         {
@@ -887,10 +996,15 @@ static int sap_decode_one_frame(void)
 static int sap_stop_play_inner(int32_t play_cb_state)
 {
     int ret = 0;
+    bool output_owned = sap_info.output_owned;
 
-    cm_set_codec_mute(PLAY_CODEC_ID, CODEC_OUTPUT, 3, ENABLE);
-    cm_stop_codec(PLAY_CODEC_ID, CODEC_OUTPUT);
-    cm_report_output_diagnostics(PLAY_CODEC_ID, "local");
+    /* A rejected start never touched the DAC, which the downlink may own. */
+    if (output_owned)
+    {
+        cm_set_codec_mute(PLAY_CODEC_ID, CODEC_OUTPUT, 3, ENABLE);
+        cm_stop_codec(PLAY_CODEC_ID, CODEC_OUTPUT);
+        cm_report_output_diagnostics(PLAY_CODEC_ID, "local");
+    }
     mprintf("[LOCAL_PCM] samples=%lu peak=%lu clippedSamples=%lu gainRatioPercent=%u dacAnalogCode=%u dacDigitalCode=%u endStatus=%ld flashCompleted=%u\r\n",
         (unsigned long)sap_info.diagnostic_pcm_samples,
         (unsigned long)sap_info.diagnostic_pcm_peak,
@@ -919,9 +1033,17 @@ static int sap_stop_play_inner(int32_t play_cb_state)
         cias_send_cmd(LOCAL_AUDIO_PLAY_STOP, DEF_FILL);
     }
 
-    if(CI_SS_PLAY_STATE_PLAYING == ciss_get(CI_SS_PLAY_STATE) && !check_combination_index_state())
+    /* While the downlink owns output, PLAYING is its AEC state, not ours. */
+    if(output_owned && CI_SS_PLAY_STATE_PLAYING == ciss_get(CI_SS_PLAY_STATE) && !check_combination_index_state())
     {
         ciss_set(CI_SS_PLAY_STATE, CI_SS_PLAY_STATE_PLAYING_TO_IDLE); // 设置播放结束
+    }
+    if (output_owned)
+    {
+        /* Release before the callback: the prompt queue may start the next
+         * prompt or close the PA through the arbiter. */
+        sap_info.output_owned = false;
+        audio_output_release(AUDIO_OUTPUT_OWNER_LOCAL);
     }
     ci_loginfo(LOG_AUDIO_PLAY, "Play end play_cb_state =%d\r\n", play_cb_state);
     if (sap_info.play_end_callback)
@@ -952,6 +1074,7 @@ static void task_simple_audio_player(void *pvParameters)
     {
         sap_msg_t msg;
         BaseType_t rst = xQueueReceive(sap_info.msg_queue, &msg, wait_time);
+        sap_loop_count++;
         if (rst == pdTRUE) // If received a message from the message queue.
         {
             // Received a message.

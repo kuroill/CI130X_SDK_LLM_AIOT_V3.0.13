@@ -198,6 +198,8 @@ void set_state_exit_wakeup(void);
 sys_wakeup_state_t get_wakeup_state(void);
 void update_awake_time(void);
 BaseType_t send_msg_to_sys_task(sys_msg_t *send_msg,BaseType_t *xHigherPriorityTaskWoken);
+/* Snapshot for the fallback supervisor: dequeued count and current backlog. */
+void sys_msg_progress(uint32_t *received, uint32_t *pending);
 
 bool check_current_playing(void);
 bool get_mute_voice_in_state( void );

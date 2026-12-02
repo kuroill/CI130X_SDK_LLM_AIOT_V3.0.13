@@ -123,7 +123,10 @@ static void clean_play_queue()
             voice_play_info.play_done_callback(voice_play_info.cmd_handle);
         }
     }
-    #if (PLAYER_CONTROL_PA)
+    #if SIMPLE_AUDIO_PLAYER_ENABLE
+    /* The ESP downlink may own the PA when a prompt is stopped or rejected. */
+    audio_play_idle_pa_off(PLAYER_CONTROL_PA != 0);
+    #elif (PLAYER_CONTROL_PA)
     audio_play_hw_pa_da_ctl(DISABLE,true);
     mprintf("pa_off\r\n");
     #else

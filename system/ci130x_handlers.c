@@ -28,6 +28,24 @@ __WEAK void	_exit(int __status)
     for(;;);
 }
 
+/* Application fault capture, called first for every trap and NMI with the
+ * saved register frame (36 words: ra=1, sp=2, mepc=33, mcause=35). The
+ * release build prints nothing below and loops with interrupts off until the
+ * watchdog resets the chip; the hook may report and reset instead. */
+__WEAK void ci_trap_hook(const uint32_t *regs)
+{
+    (void)regs;
+}
+
+/* FreeRTOS stack overflow (configCHECK_FOR_STACK_OVERFLOW); the application
+ * overrides it. Default: stop here until the watchdog resets the chip. */
+__WEAK void vApplicationStackOverflowHook(void *task, char *name)
+{
+    (void)task;
+    (void)name;
+    for(;;);
+}
+
 __WEAK uintptr_t handle_nmi(void)
 {
     ci_loginfo(LOG_FAULT_INT, "nmi\n");
@@ -139,6 +157,7 @@ void stack_trace(void * e_sp, void *cur_task_sp)
 
 uintptr_t handle_trap(uintptr_t mcause, uintptr_t sp)
 {
+    ci_trap_hook((const uint32_t *)sp);
     if ((mcause&0xFFF) == 0xFFF)
     {
         handle_nmi();
