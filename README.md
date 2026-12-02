@@ -47,7 +47,7 @@ cd .\projects\offline_asr_llm_aiot_iis_sample\firmware
 
 ```powershell
 cd C:\Mac\Home\Documents\Work\Lenwell\CI130X_SDK_LLM_AIOT_V3.0.13\ota_v4
-$ver = '3.0.35'
+$ver = '3.0.36'
 Copy-Item "..\projects\offline_asr_llm_aiot_iis_sample\firmware\full_ci1306_V$ver.bin" .
 powershell -ExecutionPolicy Bypass -File .\make_ota.ps1 ".\full_ci1306_V$ver.bin"
 ```
