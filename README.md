@@ -70,17 +70,43 @@ python3 monitor_ci1306_ai_uart.py /dev/cu.usbserial-110 | tee -a ci1306-latest.l
 
 端口号按实际连接替换。CI 板载 Type-C（UART0）输出文本日志；右侧 UART1 的 PB7/TX1 输出协议帧，两者均为 921600。需要检查原始字节时，在端口后加 `--raw`。
 
-## Windows 查看并保存串口日志
+## Windows 查看并保存CI串口日志
 
 ```powershell
 cd C:\Mac\Home\Documents\Work\Lenwell\CI130X_SDK_LLM_AIOT_V3.0.13
 .\monitor_ci1306_ai_uart.bat list
-.\monitor_ci1306_ai_uart.bat COM3 921600 2>&1 | Tee-Object -FilePath .\ci1306-windows.log -Append
-.\monitor_ci1306_ai_uart.bat COM6 921600 2>&1 | Tee-Object -FilePath .\ci1306-windows.log -Append
 .\monitor_ci1306_ai_uart.bat COM7 921600 2>&1 | Tee-Object -FilePath .\ci1306-windows.log -Append
 ```
 
 将 `COM3` 换成上一步列出的 CI 端口。日志实时显示并追加到 SDK 根目录的 `ci1306-windows.log`，按 Ctrl+C 结束。
+
+## Windows ARM64 查看并保存 ESP32 串口日志
+
+```powershell
+cd C:\Mac\Home\Documents\Work\Lenwell\lenwell-firmware
+.\monitor_ci1306_ai_uart.bat list
+
+$port = [System.IO.Ports.SerialPort]::new('COM6', 115200, 'None', 8, 'One')
+$port.Encoding = [System.Text.Encoding]::UTF8
+$port.Handshake = 'None'
+$log = $null
+try {
+    $port.Open()
+    $log = [System.IO.File]::AppendText((Join-Path $PWD 'esp32-latest.log'))
+    $log.AutoFlush = $true
+    while ($true) {
+        $text = $port.ReadExisting()
+        if ($text.Length -gt 0) {
+            $log.Write($text)
+            [Console]::Write($text)
+        }
+        Start-Sleep -Milliseconds 50
+    }
+} finally {
+    $port.Dispose()
+    if ($null -ne $log) { $log.Dispose() }
+}
+```
 
 ## 说明
 
